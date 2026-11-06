@@ -8,12 +8,15 @@ from datetime import datetime
 import multiprocessing as mp
 from collections import defaultdict
 import pathlib
+import json
 from pprint import pprint
 
 
 SCREENSHOT_DIR = f'/srv/contestweb/screens'
 TIMESTAMP = datetime.now().strftime("%Y%m%d-%H_%M_%S")
 
+# A fleet (bigsouth2026-southeast), or a site in one: its full name
+# (bigsouth2026/southeast/fiu) or just the last part (fiu)
 SITELIMIT = sys.argv[1] if len(sys.argv) > 1 else None
 
 
@@ -89,7 +92,23 @@ def main():
   hosts = list(filter(r.match, hosts))
   hosts = list(map(lambda h: Host(*h.split('.')[:2]), hosts))
 
-  hosts = list(filter(lambda h: SITELIMIT is None or SITELIMIT == h.site, hosts))
+  # Each machine's site, from what wg-fleet gives prometheus
+  with open('/run/prometheus_targets.json') as f:
+    sites = {(t['labels'].get('fleet'), t['labels'].get('hostname')): t['labels'].get('site') or ''
+             for t in json.load(f)}
+  def site_of(h):
+    return sites.get((h.site, h.host), '')
+
+  # A site gets its own page, rather than overwriting its fleet's with part of it
+  page = None
+  if SITELIMIT is not None and not any(h.site == SITELIMIT for h in hosts):
+    hosts = [h for h in hosts if SITELIMIT in (site_of(h), site_of(h).split('/')[-1])]
+    page = SITELIMIT.replace('/', '-')
+  else:
+    hosts = list(filter(lambda h: SITELIMIT is None or SITELIMIT == h.site, hosts))
+  if not hosts:
+    print(f'No connected machines in fleet or site {SITELIMIT}')
+    sys.exit(1)
 
   # fetch 24 screenshots at a time
   pool = mp.Pool(processes=24)
@@ -99,7 +118,7 @@ def main():
 
   site_hosts = defaultdict(list)
   for h in hosts:
-    site_hosts[h.site].append(h)
+    site_hosts[page or h.site].append(h)
 
   # site content generation
   site_html = defaultdict(str)
@@ -178,6 +197,7 @@ def main():
       html.write(f'<div class="row"><div class="col-md-12"><h2>{site}</h2></div>')
       html.write(html_content)
       html.write(footer)
+    print(f'Wrote /contestweb/screens/{site}.html')
 
 if __name__ == '__main__':
     main()
