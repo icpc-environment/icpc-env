@@ -459,7 +459,7 @@ def host_dirs(config, fleet):
 def cmd_status(args):
     config = load_config()
     connected = connected_hosts()
-    print(f"{'machine':<36} {'team':<34} {'backed up':<10} {'skipped':>7} {'emails':>6}  problem")
+    rows = []
     for hdir in host_dirs(config, args.fleet):
         latest = read_json(hdir / "latest.json") or {}
         fqdn = f"{hdir.name}.{hdir.parent.name}.icpcnet.internal"
@@ -472,8 +472,14 @@ def cmd_status(args):
                    or "; ".join(log_errors))
         if fqdn not in connected:
             problem = ("offline; " + problem).rstrip("; ")
-        print(f"{hdir.parent.name + '/' + hdir.name:<36} {teamname:<34} {age(latest.get('last_success')):<10} "
-              f"{latest.get('skipped_count', 0):>7} {emails:>6}  {problem}")
+        rows.append((f"{hdir.parent.name}/{hdir.name}", teamname, age(latest.get("last_success")),
+                     str(latest.get("skipped_count", 0)), str(emails), problem or "ok"))
+    # Sized to fit, as fleet names vary in length
+    header = ("machine", "team", "backed up", "skipped", "emails", "problem")
+    widths = [max(len(r[i]) for r in [header] + rows) for i in range(5)]
+    for r in [header] + rows:
+        print(f"{r[0]:<{widths[0]}}  {r[1]:<{widths[1]}}  {r[2]:<{widths[2]}}  "
+              f"{r[3]:>{widths[3]}}  {r[4]:>{widths[4]}}  {r[5]}")
 
 
 def newest_archive(repo):
