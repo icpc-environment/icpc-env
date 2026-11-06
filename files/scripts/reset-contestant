@@ -32,6 +32,15 @@ if [ -d /var/lib/icpc-printer ]; then
     find /var/lib/icpc-printer -mindepth 1 -delete
 fi
 
+# Nor read back this one's CUPS print jobs: cupsd keeps completed job history,
+# and for a day the spooled documents, in /var/spool/cups. The next team (same
+# "contestant" username, so CUPS treats them as the owner) can list the file
+# names with lpstat -W completed / IPP Get-Jobs. Stop cupsd so it doesn't
+# rewrite its cache, delete the control (c*) and data (d*) files, then restart.
+systemctl stop cups cups.socket cups.path 2>/dev/null
+find /var/spool/cups -maxdepth 1 -type f \( -name 'c*' -o -name 'd*' \) -delete
+systemctl start cups
+
 # Nor which windows this one had open
 systemctl stop icpc-focus-log
 rm -rf /run/icpc-focus
