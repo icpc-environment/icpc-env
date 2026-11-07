@@ -73,3 +73,45 @@
     state: started
     enabled: true
     daemon_reload: true
+
+# The USB Drive folder, which the image's icpc-backup leaves out, copied with
+# rsync and added to the same repos (files/usb-backup)
+- name: Install usb-backup
+  copy:
+    src: files/usb-backup
+    dest: /usr/local/sbin/usb-backup
+    mode: "0755"
+
+- name: Install icpc-usb-backup.service and its timer
+  copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    content: "{{ item.content }}"
+  loop:
+    - name: icpc-usb-backup.service
+      content: |
+        [Unit]
+        Description=Copy each team's USB Drive folder into its backups
+        After=network-online.target wg-fleet.service
+
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/sbin/usb-backup all
+        Nice=10
+    - name: icpc-usb-backup.timer
+      content: |
+        [Unit]
+        Description=Copy each team's USB Drive folder into its backups, every {{ backup_interval_minutes }} minutes
+
+        [Timer]
+        OnBootSec=5min
+        OnUnitInactiveSec={{ backup_interval_minutes }}min
+
+        [Install]
+        WantedBy=timers.target
+
+- name: Start icpc-usb-backup.timer
+  systemd:
+    name: icpc-usb-backup.timer
+    state: started
+    enabled: true
+    daemon_reload: true

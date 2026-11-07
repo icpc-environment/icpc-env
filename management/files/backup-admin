@@ -15,6 +15,9 @@ Each pull starts a `borg serve` restricted to the machine's own append-only
 repo, behind a unix socket that ssh forwards to the machine (-R). The machine's
 /icpc/scripts/icpc-backup runs borg create through it and prints one JSON line
 about the run (team, email settings, stats), kept as latest.json.
+
+usb-backup adds each team's USB Drive folder to the same repo, as usb-r<reset>-<time>
+archives (icpc-usb-backup.timer), and release puts the newest in the team's download.
 """
 import argparse
 import csv
@@ -28,6 +31,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -47,6 +51,9 @@ CSV_DIR = Path("/srv/contestweb/backups")
 
 FQDN_RE = re.compile(r"([a-z0-9][a-z0-9-]{0,62})\.([a-z][a-z0-9_-]{0,62})\.icpcnet\.internal")
 ARCHIVE_RE = re.compile(r"r(\d+)-(\d{8}T\d{6}Z)")
+USB_ARCHIVE_RE = re.compile(r"usb-r(\d+)-(\d{8}T\d{6}Z)")
+# Where usb-backup puts the USB Drive folder, which the home directory has as a symlink
+USB_PATH = "home/contestant/USB Drive"
 EXIT_DISABLED = 3
 DISABLED_RETRY = 3600
 MAX_BACKOFF = 3600
@@ -535,6 +542,9 @@ def cmd_status(args):
         emails = len((latest.get("settings") or {}).get("emails", []))
         log_errors = [f"{kind} log: {error}" for kind in ("focus", "exec")
                       if (error := (latest.get(f"{kind}_log") or {}).get("error"))]
+        usb_error = (read_json(hdir / "usb.json") or {}).get("last_error")
+        if usb_error and usb_error != latest.get("last_error"):
+            log_errors.append(f"usb: {usb_error}")
         problem = (latest.get("last_error") or ("over budget" if latest.get("over_budget") else "")
                    or "; ".join(log_errors))
         if fqdn not in connected:
@@ -549,15 +559,34 @@ def cmd_status(args):
               f"{r[3]:>{widths[3]}}  {r[4]:>{widths[4]}}  {r[5]}")
 
 
-def newest_archive(repo):
-    """The latest backup since the machine's last team reset"""
+def newest_archive(repo, pattern=ARCHIVE_RE, reset=None):
+    """The latest backup since the machine's last team reset, or since `reset`"""
     p = subprocess.run(["borg", "list", "--json", str(repo)], env=BORG_ENV, capture_output=True, text=True, check=True)
     best = None
     for a in json.loads(p.stdout)["archives"]:
-        m = ARCHIVE_RE.fullmatch(a["name"])
-        if m and (best is None or (int(m[1]), m[2]) > best[0]):
+        m = pattern.fullmatch(a["name"])
+        if m and (reset is None or int(m[1]) == reset) and (best is None or (int(m[1]), m[2]) > best[0]):
             best = ((int(m[1]), m[2]), a["name"])
     return best[1] if best else None
+
+
+def export(repo, archive, usb_archive, out):
+    """The team's files as a .tar.gz, with its USB Drive folder from usb_archive if there is one"""
+    if usb_archive is None:
+        subprocess.run(["borg", "export-tar", f"{repo}::{archive}", str(out)], env=BORG_ENV, check=True)
+        return
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        parts = [Path(tmp) / "files.tar", Path(tmp) / "usb.tar"]
+        for name, part in zip((archive, usb_archive), parts):
+            subprocess.run(["borg", "export-tar", f"{repo}::{name}", str(part)], env=BORG_ENV, check=True)
+        with tarfile.open(out, "w:gz") as merged:
+            for part in parts:
+                with tarfile.open(part) as t:
+                    for m in t:
+                        # Unpacked before the folder, the symlink would send its files to /mnt/usbdrive
+                        if m.name == USB_PATH and m.issym():
+                            continue
+                        merged.addfile(m, t.extractfile(m) if m.isfile() else None)
 
 
 def safe_name(s):
@@ -592,18 +621,19 @@ def cmd_release(args):
             row["note"] = "expired"
             rows.append(row)
             continue
+        usb_archive = newest_archive(hdir / "repo", USB_ARCHIVE_RE, reset)
         token = release.get("token") or secrets.token_urlsafe(16)
         filename = f"{safe_name(args.fleet)}-team-{safe_name(str(team.get('id') or hdir.name))}-files.tar.gz"
         out = DOWNLOADS / token / filename
-        if release.get("archive") != archive or not out.exists():
+        if release.get("archive") != archive or release.get("usb_archive") != usb_archive or not out.exists():
             out.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             tmp = out.with_suffix(".tmp.tar.gz")
-            subprocess.run(["borg", "export-tar", f"{hdir / 'repo'}::{archive}", str(tmp)], env=BORG_ENV, check=True)
+            export(hdir / "repo", archive, usb_archive, tmp)
             os.chmod(tmp, 0o644)
             os.replace(tmp, out)
         released_at = release.get("released_at") or now_iso()
-        write_json(hdir / "release.json", {"token": token, "archive": archive, "reset_ts": reset,
-                                           "file": filename, "released_at": released_at})
+        write_json(hdir / "release.json", {"token": token, "archive": archive, "usb_archive": usb_archive,
+                                           "reset_ts": reset, "file": filename, "released_at": released_at})
         expires = datetime.fromtimestamp(datetime.fromisoformat(released_at).timestamp()
                                          + config["download_days"] * 86400, timezone.utc)
         row.update({"url": f"https://{config['external_hostname']}/b/{token}/{filename}",

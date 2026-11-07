@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Backups of each team's USB Drive folder, which icpc-backup leaves out.
+
+  usb-backup <fleet|host|all>      copy every connected machine's USB Drive now
+                                   (icpc-usb-backup.timer runs `usb-backup all`)
+
+"USB Drive" in the contestant's home is a symlink to /mnt/usbdrive, the FAT
+partition on the contest drive, and the image's icpc-backup only backs up the
+home directory itself. So this copies the partition here with rsync, into
+<backup dir>/<fleet>/<host>/usb/, and when anything changed, adds it to the
+machine's borg repo as usb-r<reset>-<time>, under home/contestant/USB Drive/
+like the rest of the team's files. backup-admin release puts the newest one
+since the team reset into the team's download. Each run's outcome goes in
+usb.json beside latest.json.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+CONFIG = Path("/etc/icpc-backup.json")
+HOSTS_FILE = Path("/run/wg_fleet_hosts")
+FQDN_RE = re.compile(r"([a-z0-9][a-z0-9-]{0,62})\.([a-z][a-z0-9_-]{0,62})\.icpcnet\.internal")
+MOUNT = "/mnt/usbdrive"
+RESET_MARKER = "/icpc/team-reset-complete"
+# Where it goes in the archive, the same place the team sees it
+ARCHIVE_PATH = "home/contestant/USB Drive"
+
+# The same limits as icpc-backup puts on the home directory
+MAX_FILE_SIZE = "1m"
+EXCLUDES = [".*", "__pycache__", "node_modules", "target", "cmake-build-*", "*.o", "*.class", "*.pyc"]
+ELF_MAGIC = b"\x7fELF"
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=10",
+       "-o", "ServerAliveCountMax=3"]
+RSYNC_TIMEOUT = 120
+
+BORG_ENV = dict(os.environ, BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK="yes",
+                BORG_RELOCATED_REPO_ACCESS_IS_OK="yes")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def write_json(path, data):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def connected_hosts():
+    hosts = set()
+    try:
+        lines = HOSTS_FILE.read_text().splitlines()
+    except FileNotFoundError:
+        return hosts
+    for line in lines:
+        hosts.update(n for n in line.split("#")[0].split()[1:] if FQDN_RE.fullmatch(n))
+    return hosts
+
+
+def targets(spec):
+    hosts = connected_hosts()
+    if spec == "all":
+        return sorted(hosts)
+    if FQDN_RE.fullmatch(spec):
+        return [spec] if spec in hosts else []
+    return sorted(h for h in hosts if FQDN_RE.fullmatch(h).group(2) == spec)
+
+
+def ratelimit(config, fleet):
+    override = (config.get("fleets") or {}).get(fleet, {})
+    return int(override.get("upload_ratelimit_kib", config["upload_ratelimit_kib"]))
+
+
+def compiled(root):
+    """Compiled programs, whatever they're called: kept in the copy, so rsync
+    doesn't fetch them again, but left out of the archive"""
+    out = []
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            try:
+                with open(path, "rb") as f:
+                    if f.read(4) == ELF_MAGIC:
+                        out.append(path)
+            except OSError:
+                pass
+    return out
+
+
+def fm_escape(path):
+    return re.sub(r"([*?\[\]\\])", r"\\\1", path)
+
+
+def backup(config, fqdn):
+    """One machine: the outcome, as stored in usb.json"""
+    host, fleet = FQDN_RE.fullmatch(fqdn).groups()
+    hdir = Path(config["dir"]) / fleet / host
+    usb = read_json(hdir / "usb.json") or {}
+    usb["last_attempt"] = now_iso()
+    latest = read_json(hdir / "latest.json") or {}
+    # Only alongside the regular backups, which make the repo and know if they're wanted
+    if not (hdir / "repo").exists():
+        return dict(usb, last_error="no backups of this machine yet")
+    if latest.get("last_error") == "backups are disabled on the machine":
+        return dict(usb, last_error="backups are disabled on the machine")
+
+    p = subprocess.run(SSH + [fqdn, f"stat -c %Y {RESET_MARKER} 2>/dev/null || echo 0; "
+                                    f"mountpoint -q {MOUNT} && echo mounted"],
+                       capture_output=True, text=True, timeout=60)
+    lines = p.stdout.split()
+    if p.returncode != 0 or not lines or not lines[0].isdigit():
+        return dict(usb, last_error=(p.stderr.strip().splitlines() or [f"ssh exited {p.returncode}"])[-1])
+    reset = int(lines[0])
+    if "mounted" not in lines:
+        return dict(usb, last_error=None, mounted=False)
+
+    # One copy per team: a reset starts it again, so teams' files never mix
+    base = hdir / "usb"
+    copy = base / ARCHIVE_PATH
+    if usb.get("reset_ts") != reset:
+        shutil.rmtree(base, ignore_errors=True)
+        usb = {"last_attempt": usb["last_attempt"], "reset_ts": reset}
+    copy.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    # -r without -l: regular files only. FAT keeps times to 2s
+    p = subprocess.run(["rsync", "-rt", "--delete", "--delete-excluded", "--modify-window=1",
+                        f"--max-size={MAX_FILE_SIZE}", f"--timeout={RSYNC_TIMEOUT}",
+                        f"--bwlimit={ratelimit(config, fleet)}", "--itemize-changes",
+                        *[f"--exclude={e}" for e in EXCLUDES],
+                        "-e", " ".join(SSH), f"{fqdn}:{MOUNT}/", f"{copy}/"],
+                       capture_output=True, text=True, timeout=config["timeout"])
+    # 24: files vanished while copying, which the next run picks up
+    if p.returncode not in (0, 24):
+        return dict(usb, last_error=(p.stderr.strip().splitlines() or [f"rsync exited {p.returncode}"])[-1])
+    changed = bool(p.stdout.strip())
+
+    # What the archive gets
+    skip = set(compiled(copy))
+    files = [f for f in (os.path.join(d, n) for d, _, ns in os.walk(copy) for n in ns) if f not in skip]
+    usb.update(mounted=True, files=len(files), bytes=sum(os.path.getsize(f) for f in files),
+               last_success=now_iso(), last_error=None)
+    if not files and not usb.get("archive"):
+        return usb
+    if not changed and usb.get("archive"):
+        return usb
+
+    archive = f"usb-r{reset}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+    with tempfile.NamedTemporaryFile("w", dir=hdir, prefix=".usb-patterns.") as pf:
+        pf.write("".join(f"- fm:{fm_escape(os.path.relpath(f, base))}\n" for f in sorted(skip)))
+        pf.flush()
+        p = subprocess.run(["borg", "create", "--lock-wait", "60", "--compression", "zstd,3",
+                            "--patterns-from", pf.name, f"{hdir / 'repo'}::{archive}", ARCHIVE_PATH],
+                           cwd=base, env=BORG_ENV, capture_output=True, text=True)
+    if p.returncode not in (0, 1):
+        return dict(usb, last_error=(p.stderr.strip().splitlines() or [f"borg exited {p.returncode}"])[-1])
+    return dict(usb, archive=archive, archived_at=now_iso())
+
+
+def run(config, fqdn):
+    hdir = Path(config["dir"]).joinpath(*FQDN_RE.fullmatch(fqdn).groups()[::-1])
+    try:
+        usb = backup(config, fqdn)
+    except Exception as e:
+        usb = dict(read_json(hdir / "usb.json") or {}, last_attempt=now_iso(), last_error=str(e))
+    if hdir.is_dir():
+        write_json(hdir / "usb.json", usb)
+    return fqdn, usb
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("target", help="a fleet, a machine's <host>.<fleet>.icpcnet.internal name, or all")
+    args = parser.parse_args()
+    config = json.loads(CONFIG.read_text())
+    config["timeout"] = int(config["timeout"])
+    hosts = targets(args.target)
+    if not hosts:
+        raise SystemExit(f"no connected machines match {args.target}")
+    started = time.time()
+    copied = archived = failed = 0
+    with ThreadPoolExecutor(int(config["concurrency"])) as pool:
+        for fqdn, usb in pool.map(lambda h: run(config, h), hosts):
+            short = fqdn.removesuffix(".icpcnet.internal")
+            if usb.get("last_error"):
+                failed += 1
+                print(f"{short}: {usb['last_error'][:200]}", flush=True)
+            elif usb.get("mounted"):
+                copied += 1
+                if usb.get("archived_at", "") >= usb["last_attempt"]:
+                    archived += 1
+                    print(f"{short}: {usb['archive']}, {usb['files']} files, {usb['bytes']} bytes", flush=True)
+    print(f"{copied} copied, {archived} changed and archived, {failed} failed, of {len(hosts)} "
+          f"in {int(time.time() - started)}s")
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -180,6 +180,16 @@ cd $(mktemp -d) && borg extract /srv/backups/<fleet>/<host>/repo::exec-... \
   && ausearch --input var/log/audit -k contestant-exec -i
 ```
 
+The "USB Drive" folder in the home directory is a symlink to `/mnt/usbdrive`,
+the FAT partition on the contest drive, which `icpc-backup` doesn't follow.
+`usb-backup` (icpc-usb-backup.timer, every `backup_interval_minutes`, or
+`just contest usb-backup-now <target>`) rsyncs it from each machine to
+`/srv/backups/<fleet>/<host>/usb/`, with the same limits, and when it changed
+adds it to the repo as `usb-r<reset>-<time>`, under `home/contestant/USB Drive/`.
+`release` merges the newest one into the team's download, in place of the
+symlink. Each machine's last copy is in `usb.json`, and `backup-status` shows its
+errors.
+
 Images built with `remote_management_backup_app` give teams a Backups app on
 their desktop: "Back up now", and up to three addresses to email a copy of
 their files to after the contest, behind a privacy notice

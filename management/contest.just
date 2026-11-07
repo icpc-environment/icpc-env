@@ -74,6 +74,10 @@ backups-online fleet="":
 backup-now target:
     just mgmt backup-now "$1" --wait
 
+# Copy a fleet's, one machine's, or every USB Drive folder into its backups now (icpc-usb-backup.timer does it every backup interval)
+usb-backup-now target:
+    just mgmt ssh usb-backup "$1"
+
 # Delete all of a fleet's backups, so repos start empty before the contest. Not after teams start work
 [confirm("Delete every backup in this fleet?")]
 purge-backups fleet:
