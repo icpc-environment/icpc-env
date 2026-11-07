@@ -254,6 +254,15 @@ anonymously. Don't put secrets in them.
 `registered`, and `run <fleet> <command>` for anything else. `<fleet>` can also
 be one machine, or `all`. Server times are UTC.
 
+`just contest check [target]` is the one to run before a site starts: per site,
+it lists duplicate teams, machines with no printer or a printer typed in by
+hand, printers a machine can't reach or that CUPS doesn't have, machines
+behind on ansible-pull, settings that differ between machines, team resets
+since setup, stale backups, and machines seen today that aren't connected
+now. `target` is a fleet, a site (`fiu` or `bigsouth2026/southeast/fiu`), a
+machine, or `all`. It only reads, and runs `files/site-check` without
+installing it.
+
 Grafana's Contest overview (`files/grafana/contest-overview.json`) shows the same
 things by fleet and site. Set "Up longer than" to the time since you asked sites to
 reboot, and machines that didn't are the ones over it. Image and applied revisions,

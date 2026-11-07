@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Is each site ready: one report per site of what its connected machines say.
+
+Usage: site-check [TARGET]   (on the management server, as root)
+
+TARGET is all (the default), a fleet (bigsouth2026-southeast), a site
+(bigsouth2026/southeast/fiu, or just fiu), or one machine's full name.
+
+Asks every connected machine in TARGET, read-only, for its team, printers and
+their CUPS queues, versions and setup, then per site lists what's wrong
+(duplicate teams, no printer, printers typed in by hand, ...) and what the
+machines disagree on. Run by `just contest check`, which pipes this file in,
+so it needs no deploy.
+"""
+import collections
+import hashlib
+import re
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+PROMETHEUS = "http://127.0.0.1:9090/prometheus/api/v1/query"
+TARGETS = Path("/run/prometheus_targets.json")
+BACKUPS = Path(json.loads(Path("/etc/icpc-backup.json").read_text())["dir"])
+HEADS = Path("/var/lib/prometheus/node-exporter/icpc_fleet_heads.prom")
+BACKUP_LIMIT = 15 * 60
+DISK_MIN_PCT = 10
+
+# Runs on each machine as root; prints one JSON object. Only reads.
+COLLECT = r'''#!/usr/bin/python3
+import json, os, re, socket, subprocess, time, urllib.parse
+
+def read(p):
+    try:
+        return open(p).read().strip()
+    except OSError:
+        return None
+
+def mtime(p):
+    try:
+        return int(os.path.getmtime(p))
+    except OSError:
+        return None
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return ""
+
+def rev(p):
+    m = re.search(r"^Revision: (\S+)", read(p) or "", re.M)
+    return m.group(1)[:7] if m else None
+
+def reachable(uri):
+    u = urllib.parse.urlsplit(uri)
+    port = u.port or {"ipp": 631, "ipps": 631, "http": 80, "https": 443, "socket": 9100, "lpd": 515}.get(u.scheme)
+    if not u.hostname or not port:
+        return None
+    try:
+        socket.create_connection((u.hostname, port), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+config = json.loads(read("/icpc/config.json") or "{}")
+queues = dict(re.findall(r"^device for (\S+): (\S+)", run("lpstat", "-v"), re.M))
+enabled = set(re.findall(r"^printer (\S+) is \S+\.\s+enabled", run("lpstat", "-p"), re.M))
+accepting = set(re.findall(r"^(\S+) accepting requests", run("lpstat", "-a"), re.M))
+members = re.findall(r"^\s+(\S+)$", run("lpstat", "-c", "ContestPrinter"), re.M)
+st = os.statvfs("/")
+print(json.dumps({
+    "hostname": socket.gethostname(),
+    "config": config,
+    "queues": {n: {"uri": u, "enabled": n in enabled, "accepting": n in accepting} for n, u in queues.items()},
+    "class_members": members,
+    "reachable": {p["uri"]: reachable(p["uri"]) for p in config.get("printers", [])},
+    "queued": len(run("lpstat", "-o").splitlines()),
+    "image": rev("/icpc/version"),
+    "applied": rev("/icpc/update-version"),
+    "reset_ts": mtime("/icpc/team-reset-complete"),
+    "setup_ts": mtime("/icpc/setup-complete"),
+    "uptime": float(read("/proc/uptime").split()[0]),
+    "ntp": run("timedatectl", "show", "-p", "NTPSynchronized", "--value").strip() == "yes",
+    "disk_free_pct": round(100 * st.f_bavail / st.f_blocks),
+    # Who is at the screen; ssh sessions (ansible's included) have no seat
+    "users": sorted({f[2] for f in map(str.split, run("loginctl", "list-sessions", "--no-legend").splitlines())
+                     if len(f) > 5 and f[3] == "seat0" and f[5] == "user"}),
+    "services": {s: run("systemctl", "is-active", s).strip() for s in ("cups", "icpc-printer")},
+    "now": time.time(),
+}))
+'''
+
+# Settings that are each machine's own, rather than the same across a site
+PER_MACHINE = {"team", "printers", "ssh_keys"}
+
+
+def prom(query):
+    url = PROMETHEUS + "?" + urllib.parse.urlencode({"query": query})
+    try:
+        return json.load(urllib.request.urlopen(url, timeout=10))["data"]["result"]
+    except OSError:
+        return []
+
+
+def targets():
+    """(fleet, hostname) -> site, for connected machines"""
+    try:
+        return {(t["labels"].get("fleet"), t["labels"].get("hostname")): t["labels"].get("site") or ""
+                for t in json.loads(TARGETS.read_text())}
+    except (OSError, ValueError):
+        return {}
+
+
+def pattern(target, sites):
+    """The ansible pattern for TARGET, and a test for which sites it means"""
+    fleets = {f for f, _ in sites}
+    if target in ("", "all"):
+        return "all", lambda site: True
+    if target in fleets or target.endswith(".icpcnet.internal"):
+        return target, lambda site: True
+    match = lambda site: target in (site, site.split("/")[-1])
+    hit = sorted({f for (f, _), s in sites.items() if match(s)})
+    if not hit:
+        sys.exit(f"No connected machines in fleet or site {target}")
+    return ":".join(hit), match
+
+
+def collect(pat):
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(COLLECT)
+    os.chmod(f.name, 0o755)
+    env = dict(os.environ, ANSIBLE_STDOUT_CALLBACK="json", ANSIBLE_LOAD_CALLBACK_PLUGINS="1")
+    try:
+        p = subprocess.run(["ansible", pat, "-b", "-f", "50", "-m", "script", "-a", f.name],
+                           capture_output=True, text=True, env=env)
+    finally:
+        os.unlink(f.name)
+    try:
+        hosts = json.loads(p.stdout)["plays"][0]["tasks"][0]["hosts"]
+    except (ValueError, KeyError, IndexError):
+        sys.exit(f"ansible failed:\n{p.stderr or p.stdout}")
+    machines, failed = [], []
+    for fqdn, r in hosts.items():
+        try:
+            m = json.loads(r["stdout"].strip().splitlines()[-1])
+        except (KeyError, ValueError, IndexError):
+            failed.append(f"{fqdn.split('.icpcnet')[0]}: {(r.get('msg') or r.get('stderr') or 'no answer').strip()[:100]}")
+            continue
+        m["fqdn"] = fqdn
+        m["name"], m["fleet"] = fqdn.split(".")[:2]
+        machines.append(m)
+    return machines, failed
+
+
+def last_backup(m):
+    """Seconds since the machine's last backup, or None"""
+    try:
+        ts = json.loads((BACKUPS / m["fleet"] / m["name"] / "latest.json").read_text()).get("last_success")
+    except (OSError, ValueError):
+        return None
+    return time.time() - datetime.fromisoformat(ts).timestamp() if ts else None
+
+
+def fleet_heads():
+    """fleet -> latest revision in its last-minute repo, from fleet-heads"""
+    try:
+        return dict(re.findall(r'fleet="([^"]+)",revision="([^"]+)"', HEADS.read_text()))
+    except OSError:
+        return {}
+
+
+def team_id(m):
+    return str((m["config"].get("team") or {}).get("id") or "")
+
+
+def ago(seconds):
+    if seconds is None:
+        return "never"
+    s = int(seconds)
+    return f"{s // 60}m" if s < 7200 else f"{s // 3600}h" if s < 172800 else f"{s // 86400}d"
+
+
+def names(ms, limit=12):
+    ns = sorted(m["name"] for m in ms)
+    return ", ".join(ns[:limit]) + (f" and {len(ns) - limit} more" if len(ns) > limit else "")
+
+
+def counts(ms, key):
+    """Lines of 'count  value' for a per-machine value, most common first"""
+    c = collections.Counter(key(m) for m in ms)
+    return [(n, v) for v, n in c.most_common()]
+
+
+def report(site, ms, problems, teams_in_fleet, heads):
+    out = []
+
+    def bad(what, who):
+        if who:
+            problems.append(site)
+            out.append(f"  ! {what}: {names(who)}")
+
+    ids = sorted({team_id(m) for m in ms} - {""}, key=lambda t: (len(t), t))
+    out.append(f"  teams: {len(ids)}" + (f" ({ids[0]} to {ids[-1]})" if ids else ""))
+    bad("no team", [m for m in ms if not team_id(m)])
+    # Teams are unique across the fleet, not just the site
+    for t in ids:
+        dupes = teams_in_fleet[(ms[0]["fleet"], t)]
+        if len(dupes) > 1:
+            bad(f"team {t} on {len(dupes)} machines", dupes)
+    bad("hostname doesn't match the team", [m for m in ms if team_id(m) and m["hostname"] != f"icpc-team-{team_id(m)}"])
+    bad("hostname taken by another machine (wg-fleet added --N)", [m for m in ms if "--" in m["name"]])
+
+    # Printers, as configured and as CUPS has them
+    out.append("  printers:")
+    sets = counts(ms, lambda m: tuple(sorted(f"{p.get('note') or p.get('group')}: {p['uri']} ({p.get('driver')})"
+                                             for p in m["config"].get("printers", []))))
+    for n, s in sets:
+        out.append(f"    {n:>3}  {' + '.join(s) if s else '(none)'}")
+    bad("no printer", [m for m in ms if not m["config"].get("printers")])
+    bad("printer typed in by hand", [m for m in ms if any(p.get("group") == "manual" for p in m["config"].get("printers", []))])
+    bad("printer not reachable from the machine", [m for m in ms if any(v is False for v in m["reachable"].values())])
+    bad("printer missing from CUPS", [m for m in ms if {p["uri"] for p in m["config"].get("printers", [])}
+                                      - {q["uri"] for n, q in m["queues"].items() if n.startswith("Printer")}])
+    bad("printer queue disabled or rejecting jobs", [m for m in ms if any(not (q["enabled"] and q["accepting"])
+                                                                          for n, q in m["queues"].items()
+                                                                          if n.startswith("Printer") or n in ("ContestPrinter", "icpc"))])
+    bad("ContestPrinter class has no printers", [m for m in ms if m["config"].get("printers") and not m["class_members"]])
+    bad("print jobs queued", [m for m in ms if m["queued"]])
+    bad("cups or icpc-printer not running", [m for m in ms if any(v != "active" for v in m["services"].values())])
+
+    # Versions
+    c = counts(ms, lambda m: m["image"] or "?")
+    out.append("  image: " + ", ".join(f"{v} ({n})" for n, v in c))
+    if len(c) > 1:
+        problems.append(site)
+    out.append("  ansible-pull applied: " + ", ".join(f"{v} ({n})" for n, v in counts(ms, lambda m: m["applied"] or "?"))
+               + (f"; fleet repo is at {heads[ms[0]['fleet']]}" if ms[0]["fleet"] in heads else ""))
+    bad("behind the fleet repo (just contest trigger-ansible)",
+        [m for m in ms if m["fleet"] in heads and m["applied"] != heads[m["fleet"]]])
+
+    # Settings that should be the same across the site
+    keys = sorted({k for m in ms for k in m["config"]} - PER_MACHINE)
+    for k in keys:
+        c = collections.defaultdict(list)
+        for m in ms:
+            c[hashlib.sha1(json.dumps(m["config"].get(k), sort_keys=True).encode()).hexdigest()].append(m)
+        if len(c) > 1:
+            groups = sorted(c.values(), key=len, reverse=True)
+            vals = lambda g: json.dumps(g[0]["config"].get(k), sort_keys=True)[:60]
+            bad(f"setting {k} differs; most have {vals(groups[0])}, these have others",
+                [m for g in groups[1:] for m in g])
+
+    # Reset, uptime, clocks, disks, backups, who's logged in
+    # Not a problem before the practice; after it, every machine should have been reset
+    tz = ZoneInfo(ms[0]["config"].get("timezone") or "UTC")
+    fmt = lambda t: datetime.fromtimestamp(t, tz).strftime("%a %b %-d %H:%M %Z")
+    since = [m for m in ms if m["setup_ts"] and (m["reset_ts"] or 0) >= m["setup_ts"]]
+    if since:
+        resets = [m["reset_ts"] for m in since]
+        out.append(f"  team reset since setup: {len(since)} of {len(ms)}, {fmt(min(resets))} to {fmt(max(resets))}"
+                   + (f"; not: {names([m for m in ms if m not in since])}" if len(since) < len(ms) else ""))
+    else:
+        out.append(f"  team reset since setup: none of {len(ms)}")
+    up = [m["uptime"] for m in ms]
+    out.append(f"  uptime: {ago(min(up))} to {ago(max(up))}")
+    bad("clock not synced", [m for m in ms if not m["ntp"]])
+    bad("clock off by 5s or more", [m for m in ms if abs(m["now"] - m["_seen"]) > 5 + m["_rtt"]])
+    bad(f"disk under {DISK_MIN_PCT}% free", [m for m in ms if m["disk_free_pct"] < DISK_MIN_PCT])
+    bad("backups disabled", [m for m in ms if not (m["config"].get("backup") or {}).get("enabled")])
+    bad(f"no backup in {BACKUP_LIMIT // 60} min", [m for m in ms if (m["config"].get("backup") or {}).get("enabled")
+                                                    and (last_backup(m) or 1e9) > BACKUP_LIMIT])
+    out.append("  at the screen: " + ", ".join(f"{v or 'login screen'} ({n})" for n, v in counts(ms, lambda m: ",".join(m["users"]))))
+    return out
+
+
+def main(target):
+    sites = targets()
+    pat, wanted = pattern(target, sites)
+    start = time.time()
+    machines, failed = collect(pat)
+    for m in machines:
+        # How long ansible took bounds how far off a machine's clock can look
+        m["_seen"], m["_rtt"] = start, time.time() - start
+        m["site"] = sites.get((m["fleet"], m["name"])) or m["config"].get("site") or "(no site: still in setup)"
+    # Before narrowing to the site: a site's machines collect their whole fleet
+    teams_in_fleet = collections.defaultdict(list)
+    for m in machines:
+        if team_id(m):
+            teams_in_fleet[(m["fleet"], team_id(m))].append(m)
+    machines = [m for m in machines if wanted(m["site"])]
+
+    by_site = collections.defaultdict(list)
+    for m in machines:
+        by_site[m["site"]].append(m)
+
+    # Seen in the last day, but not connected now
+    seen = collections.defaultdict(set)
+    for r in prom('max by (fleet, site, hostname) (max_over_time(up{job="node_exporter"}[24h]))'):
+        if wanted(r["metric"].get("site", "")):
+            seen[r["metric"].get("site", "")].add(r["metric"]["hostname"])
+
+    heads = fleet_heads()
+
+    problems = []
+    for site in sorted(by_site):
+        ms = by_site[site]
+        print(f"== {site} ({', '.join(sorted({m['fleet'] for m in ms}))}): {len(ms)} machines")
+        if site.startswith("(no site"):
+            print(f"  {names(ms, 40)}")
+            continue
+        for line in report(site, ms, problems, teams_in_fleet, heads):
+            print(line)
+        gone = seen.get(site, set()) - {m["name"] for m in ms}
+        if gone:
+            print(f"  offline now, but seen in the last day: {', '.join(sorted(gone))}")
+        print()
+    if failed:
+        print("== Couldn't ask")
+        for f in sorted(failed):
+            print(f"  {f}")
+        print()
+    ok = sorted(set(by_site) - set(problems) - {s for s in by_site if s.startswith("(no site")})
+    print(f"{len(machines)} machines at {len(by_site)} sites. "
+          f"Look at: {', '.join(sorted(set(problems))) or 'nothing'}" + (f". Clean: {', '.join(ok)}" if ok else ""))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "all")

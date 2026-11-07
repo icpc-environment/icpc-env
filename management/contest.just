@@ -79,6 +79,10 @@ backup-now target:
 purge-backups fleet:
     just mgmt ssh backup-admin purge "$1" --yes
 
+# Is each site ready: duplicate teams, printers (and any typed in by hand), versions, resets, backups, settings that differ. Read-only
+check target="all":
+    just mgmt ssh python3 - "$1" < files/site-check
+
 # Grab every connected machine's screen, into https://<server>/contestweb/screens/
 screenshots fleet="":
     just mgmt ssh do-screenshots $1
