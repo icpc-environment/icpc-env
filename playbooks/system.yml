@@ -6,6 +6,7 @@
       # performance tools
       - htop
       - btop        # a modern resource monitor
+      - fastfetch   # system summary; contestants try it on unfamiliar machines
       - iotop
       # misc admin tools
       - util-linux-extra  # for hwclock
