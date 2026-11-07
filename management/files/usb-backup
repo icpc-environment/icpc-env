@@ -19,7 +19,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -119,9 +118,10 @@ def backup(config, fqdn):
     latest = read_json(hdir / "latest.json") or {}
     # Only alongside the regular backups, which make the repo and know if they're wanted
     if not (hdir / "repo").exists():
-        return dict(usb, last_error="no backups of this machine yet")
+        return dict(usb, last_error=None, skipped="no backups of this machine yet")
     if latest.get("last_error") == "backups are disabled on the machine":
-        return dict(usb, last_error="backups are disabled on the machine")
+        return dict(usb, last_error=None, skipped="backups are disabled on the machine")
+    usb.pop("skipped", None)
 
     p = subprocess.run(SSH + [fqdn, f"stat -c %Y {RESET_MARKER} 2>/dev/null || echo 0; "
                                     f"mountpoint -q {MOUNT} && echo mounted"],
@@ -196,22 +196,24 @@ def main():
     if not hosts:
         raise SystemExit(f"no connected machines match {args.target}")
     started = time.time()
-    copied = archived = failed = 0
+    copied = archived = skipped = failed = 0
     with ThreadPoolExecutor(int(config["concurrency"])) as pool:
         for fqdn, usb in pool.map(lambda h: run(config, h), hosts):
             short = fqdn.removesuffix(".icpcnet.internal")
             if usb.get("last_error"):
                 failed += 1
                 print(f"{short}: {usb['last_error'][:200]}", flush=True)
+            elif usb.get("skipped"):
+                skipped += 1
             elif usb.get("mounted"):
                 copied += 1
                 if usb.get("archived_at", "") >= usb["last_attempt"]:
                     archived += 1
                     print(f"{short}: {usb['archive']}, {usb['files']} files, {usb['bytes']} bytes", flush=True)
-    print(f"{copied} copied, {archived} changed and archived, {failed} failed, of {len(hosts)} "
-          f"in {int(time.time() - started)}s")
-    if failed:
-        sys.exit(1)
+    # Machines dropping off is normal, so failures are left to backup-admin status,
+    # rather than failing the timer's unit every time
+    print(f"{copied} copied, {archived} changed and archived, {skipped} skipped, {failed} failed, "
+          f"of {len(hosts)} in {int(time.time() - started)}s")
 
 
 if __name__ == "__main__":
