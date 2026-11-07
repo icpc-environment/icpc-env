@@ -3,7 +3,9 @@
 
   backup-admin daemon              pull every machine on its fleet's interval, and
                                    when one asks (icpc-backupd.service runs this)
-  backup-admin now <fleet|host>    back up a fleet, or one machine, now
+  backup-admin now [--wait] <fleet|host|all>
+                                   back up a fleet, one machine, or every connected
+                                   machine now; --wait until each has been tried
   backup-admin status [fleet]      when each machine last backed up
   backup-admin release <fleet>     make each team's latest backup downloadable,
                                    and write the CSV of links to email them
@@ -428,19 +430,76 @@ def fleet_arg(fleet):
 
 def targets(spec):
     hosts = connected_hosts()
+    if spec == "all":
+        return sorted(hosts)
     if FQDN_RE.fullmatch(spec):
         return [spec] if spec in hosts else []
     return sorted(h for h in hosts if FQDN_RE.fullmatch(h).group(2) == spec)
+
+
+def attempted_since(config, fqdn, since):
+    """The machine's latest.json if it has been tried since `since`, else None"""
+    latest = read_json(host_dir(config, fqdn) / "latest.json") or {}
+    ts = latest.get("last_attempt")
+    return latest if ts and datetime.fromisoformat(ts).timestamp() >= since else None
 
 
 def cmd_now(args):
     hosts = targets(args.target)
     if not hosts:
         raise SystemExit(f"no connected machines match {args.target}")
+    # last_attempt is to the second, and the daemon may be mid-run on some
+    # (it runs them again after), so any attempt ending from now counts
+    started = int(time.time())
     SPOOL.mkdir(parents=True, exist_ok=True)
     for h in hosts:
         (SPOOL / h).touch()
-    print(f"queued {len(hosts)} machine(s)")
+    print(f"queued {len(hosts)} machine(s)", flush=True)
+    if args.wait:
+        wait_for(load_config(), hosts, started, args.timeout)
+
+
+def wait_for(config, hosts, started, timeout):
+    """Until every machine has been tried since `started`, or has dropped off;
+    the daemon does the work, so ^C only stops the waiting"""
+    done, gone, shown, last_shown = {}, set(), None, 0
+    while True:
+        connected = connected_hosts()
+        for h in hosts:
+            if h not in done and h not in gone:
+                latest = attempted_since(config, h, started)
+                if latest is not None:
+                    done[h] = latest
+                elif h not in connected:
+                    gone.add(h)
+        waiting = len(hosts) - len(done) - len(gone)
+        elapsed = int(time.time() - started)
+        # At most every 10s, as hundreds of machines finish a few at a time
+        if (len(done), len(gone)) != shown and (time.time() - last_shown >= 10 or not waiting):
+            shown, last_shown = (len(done), len(gone)), time.time()
+            print(f"  {elapsed}s: {len(done)} of {len(hosts)} tried" + (f", {len(gone)} dropped off" if gone else ""),
+                  flush=True)
+        if not waiting or elapsed > timeout:
+            break
+        time.sleep(2)
+
+    disabled = sorted(h for h, l in done.items() if l.get("last_error") == "backups are disabled on the machine")
+    failed = sorted(h for h, l in done.items() if l.get("last_error") and h not in disabled)
+    ok = len(done) - len(failed) - len(disabled)
+    short = lambda h: h.removesuffix(".icpcnet.internal")
+    print(f"{ok} backed up, {len(failed)} failed, {len(disabled)} with backups disabled, "
+          f"{len(gone)} dropped off, {waiting} still waiting, in {int(time.time() - started)}s")
+    for h in failed:
+        print(f"  failed: {short(h)}: {str(done[h]['last_error'])[:200]}")
+    for h in sorted(gone):
+        print(f"  dropped off: {short(h)}")
+    if disabled:
+        print(f"  backups disabled: {', '.join(map(short, disabled))}")
+    if waiting:
+        print(f"  gave up after {timeout}s waiting for: "
+              f"{', '.join(short(h) for h in hosts if h not in done and h not in gone)}")
+    if failed or waiting:
+        sys.exit(1)
 
 
 def age(iso):
@@ -575,7 +634,9 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("daemon")
     p = sub.add_parser("now")
-    p.add_argument("target", help="a fleet, or a machine's <host>.<fleet>.icpcnet.internal name")
+    p.add_argument("target", help="a fleet, a machine's <host>.<fleet>.icpcnet.internal name, or all")
+    p.add_argument("--wait", action="store_true", help="wait until each machine has been tried, and summarize")
+    p.add_argument("--timeout", type=int, default=1800, help="seconds to wait at most (default 1800)")
     p = sub.add_parser("status")
     p.add_argument("fleet", nargs="?", type=fleet_arg)
     p = sub.add_parser("release")

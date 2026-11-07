@@ -28,9 +28,9 @@ ssh *args:
 logs unit="wg-fleet":
     just mgmt ssh journalctl -fu "$1"
 
-# Back up a fleet, or one machine (<host>.<fleet>.icpcnet.internal), now
-backup-now target:
-    just mgmt ssh backup-admin now "$1"
+# Back up a fleet, one machine (<host>.<fleet>.icpcnet.internal), or all, now. `--wait` waits until each has been tried
+backup-now target *flags:
+    just mgmt ssh backup-admin now "$@"
 
 # When each machine was last backed up, for one fleet or all of them
 backup-status fleet="":

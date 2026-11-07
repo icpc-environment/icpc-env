@@ -190,13 +190,14 @@ list of addresses.
 
 ```
 backup-admin status [fleet]     # when each machine last backed up, what it left out
-backup-admin now <fleet|host>   # back up now
+backup-admin now [--wait] <fleet|host|all>   # back up now; --wait until each has been tried
 ```
 
 At the end of the contest:
 
-1. `backup-admin now <fleet>`, then `backup-admin status <fleet>` until every
-   machine has backed up since the contest ended.
+1. `backup-admin now --wait <fleet>` (`just contest backup-now <fleet>`). It
+   returns once every connected machine has been tried, and lists the ones
+   that failed or dropped off.
 2. Once results are final, `backup-admin release <fleet>`. Each team's latest
    backup (since its machine's last team reset) becomes a tarball at an
    unguessable `https://<server>/b/<token>/...` link, and

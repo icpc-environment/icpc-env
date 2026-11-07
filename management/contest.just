@@ -70,9 +70,9 @@ backups fleet="":
 backups-online fleet="":
     -@just mgmt backup-status "$1" | grep -v ' offline'
 
-# Back up a fleet, or one machine, now
+# Back up a fleet, one machine, or all now, and wait until each has been tried (^C stops only the waiting)
 backup-now target:
-    just mgmt backup-now "$1"
+    just mgmt backup-now "$1" --wait
 
 # Delete all of a fleet's backups, so repos start empty before the contest. Not after teams start work
 [confirm("Delete every backup in this fleet?")]
