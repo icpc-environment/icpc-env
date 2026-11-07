@@ -38,7 +38,7 @@ DISK_MIN_PCT = 10
 
 # Runs on each machine as root; prints one JSON object. Only reads.
 COLLECT = r'''#!/usr/bin/python3
-import json, os, re, socket, subprocess, time, urllib.parse
+import json, os, random, re, socket, subprocess, time, urllib.parse
 
 def read(p):
     try:
@@ -67,11 +67,16 @@ def reachable(uri):
     port = u.port or {"ipp": 631, "ipps": 631, "http": 80, "https": 443, "socket": 9100, "lpd": 515}.get(u.scheme)
     if not u.hostname or not port:
         return None
-    try:
-        socket.create_connection((u.hostname, port), timeout=5).close()
-        return True
-    except OSError:
-        return False
+    # Every machine at a site asks at once, and an old printer refuses some of
+    # that many connections, so spread out the retries before calling it unreachable
+    for attempt in range(3):
+        time.sleep(random.uniform(0, 3) if attempt else random.uniform(0, 1))
+        try:
+            socket.create_connection((u.hostname, port), timeout=5).close()
+            return True
+        except OSError:
+            pass
+    return False
 
 config = json.loads(read("/icpc/config.json") or "{}")
 queues = dict(re.findall(r"^device for (\S+): (\S+)", run("lpstat", "-v"), re.M))
