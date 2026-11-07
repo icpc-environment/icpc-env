@@ -50,6 +50,12 @@ ARCHIVE_RE = re.compile(r"r(\d+)-(\d{8}T\d{6}Z)")
 EXIT_DISABLED = 3
 DISABLED_RETRY = 3600
 MAX_BACKOFF = 3600
+# Machines are on the VPN, so a live one connects in well under a second; a
+# dead one shouldn't hold a backup slot. Keepalives share the site's uplink
+# with the upload, so give a running backup longer before calling it dead
+SSH_CONNECT_TIMEOUT = 5
+SSH_ALIVE_INTERVAL = 10
+SSH_ALIVE_COUNT = 3
 
 BORG_ENV = dict(os.environ, BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK="yes",
                 BORG_RELOCATED_REPO_ACCESS_IS_OK="yes")
@@ -158,7 +164,9 @@ def pull(config, fqdn):
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         try:
             p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                                "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=30",
+                                "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
+                                "-o", f"ServerAliveInterval={SSH_ALIVE_INTERVAL}",
+                                "-o", f"ServerAliveCountMax={SSH_ALIVE_COUNT}",
                                 "-R", f"{remote}:{local}", fqdn,
                                 "sudo", "/icpc/scripts/icpc-backup", "run", "--repo", str(repo),
                                 "--socket", remote, "--archive-ts", ts,
