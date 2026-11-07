@@ -68,7 +68,7 @@ fleets:
 backup_enabled: true
 backup_dir: /srv/backups
 # How often each machine is backed up, and how long one may take
-backup_interval_minutes: 15
+backup_interval_minutes: 10
 backup_timeout_minutes: 15
 # Per machine; a site's uplink is shared with judging
 backup_upload_ratelimit_kib: 256
