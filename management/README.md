@@ -269,6 +269,13 @@ configs here, with the region group_vars' `config_passphrases` (and any in
 for its batchpass plugin; without it the check still runs, just without the
 roster.
 
+`just contest inventory [target]` records each machine's hardware: model, laptop
+or desktop, CPU, memory, disks, graphics, network, screens and what resolution
+they're running at, battery health, UEFI or BIOS. It prints a summary per site
+and saves a JSON and a CSV (one row per machine) to
+`https://<server>/contestweb/inventory/`. Read-only, and like `check` it runs
+`files/hardware-inventory` without installing it.
+
 Grafana's Contest overview (`files/grafana/contest-overview.json`) shows the same
 things by fleet and site. Set "Up longer than" to the time since you asked sites to
 reboot, and machines that didn't are the ones over it. Image and applied revisions,

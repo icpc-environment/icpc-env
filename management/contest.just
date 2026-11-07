@@ -96,6 +96,10 @@ check target="all":
 screenshots fleet="":
     just mgmt ssh do-screenshots $1
 
+# Each machine's hardware: model, laptop or not, CPU, memory, disks, screens, battery, UEFI or BIOS. Read-only. Saved to https://<server>/contestweb/inventory/
+inventory target="all":
+    just mgmt ssh python3 - "$1" < files/hardware-inventory
+
 # Who registered, by real IP: time, source IP, fleet, site, hostname. `since` is for journalctl, e.g. "2 hours ago"
 registered since="today":
     #!/usr/bin/env bash

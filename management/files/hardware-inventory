@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""What hardware each connected machine is: model, laptop or not, CPU, memory,
+disks, graphics, network, screens, battery, firmware.
+
+Usage: hardware-inventory [TARGET]   (on the management server, as root)
+
+TARGET is all (the default), a fleet (bigsouth2026-southeast), a site
+(bigsouth2026/southeast/fiu, or just fiu), or one machine's full name.
+
+Asks every connected machine in TARGET, read-only, then prints a summary per site
+and one line per machine, and writes everything it found to
+/srv/contestweb/inventory/ as JSON and CSV (https://<server>/contestweb/inventory/).
+Run by `just contest inventory`, which pipes this file in, so it needs no deploy.
+"""
+import collections
+import csv
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+TARGETS = Path("/run/prometheus_targets.json")
+OUT = Path("/srv/contestweb/inventory")
+
+# Runs on each machine as root; prints one JSON object. Only reads.
+COLLECT = r'''#!/usr/bin/python3
+import glob, json, os, re, socket, subprocess
+
+def read(p, binary=False):
+    try:
+        with open(p, "rb" if binary else "r") as f:
+            return f.read() if binary else f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+def run(*cmd, env=None):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env).stdout
+    except Exception:
+        return ""
+
+def dmi(k):
+    v = read(f"/sys/class/dmi/id/{k}")
+    return None if v in (None, "", "Default string", "To Be Filled By O.E.M.", "System Product Name") else v
+
+# SMBIOS chassis types
+LAPTOP = {8, 9, 10, 14, 30, 31, 32}       # portable, laptop, notebook, sub-notebook, tablet, convertible, detachable
+ALL_IN_ONE = {13}
+def form_factor():
+    try:
+        t = int(dmi("chassis_type") or 0)
+    except ValueError:
+        t = 0
+    if t in LAPTOP or glob.glob("/sys/class/power_supply/BAT*"):
+        return "laptop"
+    if t in ALL_IN_ONE:
+        return "all-in-one"
+    if run("systemd-detect-virt", "--vm").strip() not in ("", "none"):
+        return "virtual"
+    return "desktop"
+
+def cpu():
+    info = read("/proc/cpuinfo") or ""
+    m = re.search(r"^model name\s*:\s*(.+)$", info, re.M)
+    cores = {(p, c) for p, c in re.findall(r"^physical id\s*:\s*(\d+).*?^core id\s*:\s*(\d+)", info, re.M | re.S)}
+    return {"model": re.sub(r"\s+", " ", m.group(1)) if m else None,
+            "cores": len(cores) or None, "threads": os.cpu_count()}
+
+def memory():
+    m = re.search(r"^MemTotal:\s+(\d+)", read("/proc/meminfo") or "", re.M)
+    dimms = []
+    for block in run("dmidecode", "-t", "17").split("\n\n"):
+        size = re.search(r"^\s*Size: (\d+) (GB|MB)", block, re.M)
+        if not size:
+            continue
+        speed = re.search(r"^\s*Configured Memory Speed: (\d+)", block, re.M) or re.search(r"^\s*Speed: (\d+)", block, re.M)
+        kind = re.search(r"^\s*Type: (\S+)", block, re.M)
+        dimms.append({"gb": int(size[1]) / (1024 if size[2] == "MB" else 1),
+                      "type": kind[1] if kind else None, "mts": int(speed[1]) if speed else None})
+    return {"total_gb": round(int(m[1]) / 1024 / 1024, 1) if m else None, "dimms": dimms}
+
+def disks():
+    root = run("findmnt", "-n", "-o", "SOURCE", "/").strip()
+    boot = run("lsblk", "-n", "-s", "-o", "NAME,TYPE", "-r", root).split()
+    boot_disk = boot[boot.index("disk") - 1] if "disk" in boot else None
+    out = []
+    for d in json.loads(run("lsblk", "-J", "-d", "-b", "-o", "NAME,MODEL,SIZE,ROTA,TRAN,TYPE,RM") or '{"blockdevices": []}')["blockdevices"]:
+        if d["type"] != "disk" or d["name"].startswith(("zram", "loop")):
+            continue
+        out.append({"name": d["name"], "model": (d.get("model") or "").strip() or None, "gb": round(int(d["size"]) / 1e9),
+                    "transport": d.get("tran"), "rotational": d.get("rota") in (True, "1"),
+                    "removable": d.get("rm") in (True, "1"), "boot": d["name"] == boot_disk})
+    return out
+
+def pci(classes):
+    out = []
+    for line in run("lspci", "-mm", "-nn").splitlines():
+        f = re.findall(r'"([^"]*)"', line)
+        if len(f) >= 3 and any(f"[{c}" in f[0] for c in classes):
+            out.append(re.sub(r"\s*\[[0-9a-f]{4}\]", "", f"{f[1]} {f[2]}").strip())
+    return out
+
+def network():
+    default = re.search(r"\bdev (\S+)", run("ip", "route", "show", "default"))
+    out = []
+    for path in sorted(glob.glob("/sys/class/net/*")):
+        name = os.path.basename(path)
+        if not os.path.exists(f"{path}/device") or name.startswith("wg"):
+            continue
+        speed = read(f"{path}/speed")
+        out.append({"name": name, "wifi": os.path.exists(f"{path}/wireless"),
+                    "driver": os.path.basename(os.path.realpath(f"{path}/device/driver")),
+                    "mac": read(f"{path}/address"), "up": read(f"{path}/operstate") == "up",
+                    "mbps": int(speed) if speed and speed.lstrip("-").isdigit() and int(speed) > 0 else None,
+                    "default_route": bool(default and default[1] == name)})
+    return out
+
+def edid(raw):
+    """Monitor maker, name and size from its EDID"""
+    if not raw or len(raw) < 128 or raw[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return {}
+    v = int.from_bytes(raw[8:10], "big")
+    maker = "".join(chr(64 + (v >> s & 31)) for s in (10, 5, 0))
+    name = None
+    for i in range(54, 126, 18):
+        if raw[i:i + 3] == b"\x00\x00\x00" and raw[i + 3] == 0xFC:
+            name = raw[i + 5:i + 18].split(b"\n")[0].decode("ascii", "replace").strip()
+    w, h = raw[21], raw[22]
+    inches = round((w * w + h * h) ** 0.5 / 2.54, 1) if w and h else None
+    # The preferred mode, from the first detailed timing descriptor
+    d = raw[54:72]
+    native = None
+    if d[0] or d[1]:
+        native = f"{d[2] | (d[4] & 0xF0) << 4}x{d[5] | (d[7] & 0xF0) << 4}"
+    return {"maker": maker, "name": name, "inches": inches, "native": native}
+
+def screens():
+    out = {}
+    for path in sorted(glob.glob("/sys/class/drm/card*-*")):
+        if read(f"{path}/status") != "connected":
+            continue
+        port = os.path.basename(path).split("-", 1)[1]
+        modes = (read(f"{path}/modes") or "").split()
+        e = edid(read(f"{path}/edid", True))
+        out[port] = dict(e, port=port, internal=port.startswith(("eDP", "LVDS", "DSI")),
+                         native=e.get("native") or (modes[0] if modes else None), current=None)
+    # What X is showing now, as whoever is at the screen
+    user = next((f[2] for f in map(str.split, run("loginctl", "list-sessions", "--no-legend").splitlines())
+                 if len(f) > 5 and f[3] == "seat0" and f[5] == "user"), "contestant")
+    xr = run("runuser", "-u", user, "--", "env", "DISPLAY=:0", "xrandr", "--current")
+    found = re.findall(r"^(\S+) connected (primary )?(?:(\d+x\d+)\+\d+\+\d+)?", xr, re.M)
+    # xrandr names ports HDMI-1 or HDMI-A-1 where the kernel says HDMI-A-1, and
+    # daisy-chained DisplayPort ones DP-1-8, so match those by elimination
+    unmatched = []
+    for name, primary, current in found:
+        key = next((p for p in out if p == name or p.replace("-A-", "-") == name), None)
+        if key:
+            out[key].update(current=current or None, primary=bool(primary))
+        else:
+            unmatched.append((name, primary, current))
+    spare = [p for p in out if "primary" not in out[p]]
+    for (name, primary, current), key in zip(unmatched, spare if len(spare) == len(unmatched) else []):
+        out[key].update(current=current or None, primary=bool(primary))
+    if len(spare) != len(unmatched):
+        for name, primary, current in unmatched:
+            out[name] = {"port": name, "current": current or None, "primary": bool(primary)}
+    return list(out.values())
+
+def battery():
+    for path in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        full = read(f"{path}/energy_full") or read(f"{path}/charge_full")
+        design = read(f"{path}/energy_full_design") or read(f"{path}/charge_full_design")
+        ac = [read(f"{p}/online") for p in glob.glob("/sys/class/power_supply/*") if read(f"{p}/type") == "Mains"]
+        return {"charge_pct": int(read(f"{path}/capacity") or 0), "status": read(f"{path}/status"),
+                "health_pct": round(100 * int(full) / int(design)) if full and design and int(design) else None,
+                "on_ac": "1" in ac if ac else None, "model": read(f"{path}/model_name")}
+    return None
+
+def secure_boot():
+    for p in glob.glob("/sys/firmware/efi/efivars/SecureBoot-*"):
+        v = read(p, True)
+        return bool(v and v[-1])
+    return None
+
+def touchscreen():
+    return "ID_INPUT_TOUCHSCREEN=1" in run("udevadm", "info", "--export-db")
+
+print(json.dumps({
+    "hostname": socket.gethostname(),
+    "team": (json.loads(read("/icpc/config.json") or "{}").get("team") or {}),
+    "vendor": dmi("sys_vendor"), "model": dmi("product_name"), "version": dmi("product_version"),
+    "family": dmi("product_family"), "serial": dmi("product_serial"),
+    "board": " ".join(filter(None, (dmi("board_vendor"), dmi("board_name")))) or None,
+    "chassis_type": dmi("chassis_type"), "form": form_factor(),
+    "firmware": "UEFI" if os.path.isdir("/sys/firmware/efi") else "BIOS", "secure_boot": secure_boot(),
+    "bios": " ".join(filter(None, (dmi("bios_vendor"), dmi("bios_version"), dmi("bios_date")))) or None,
+    "cpu": cpu(), "memory": memory(), "disks": disks(),
+    "gpus": pci(("0300", "0302", "0380")), "network": network(), "screens": screens(),
+    "battery": battery(), "backlight": bool(glob.glob("/sys/class/backlight/*")), "touchscreen": touchscreen(),
+    "kernel": os.uname().release,
+}))
+'''
+
+
+def targets():
+    """(fleet, hostname) -> site, for connected machines"""
+    try:
+        return {(t["labels"].get("fleet"), t["labels"].get("hostname")): t["labels"].get("site") or ""
+                for t in json.loads(TARGETS.read_text())}
+    except (OSError, ValueError):
+        return {}
+
+
+def pattern(target, sites):
+    """The ansible pattern for TARGET, and a test for which sites it means"""
+    fleets = {f for f, _ in sites}
+    if target in ("", "all") or target in fleets or target.endswith(".icpcnet.internal"):
+        return target or "all", lambda site: True
+    match = lambda site: target in (site, site.split("/")[-1])
+    hit = sorted({f for (f, _), s in sites.items() if match(s)})
+    if not hit:
+        sys.exit(f"No connected fleet or site {target}")
+    return ":".join(hit), match
+
+
+def collect(pat):
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+        f.write(COLLECT)
+    os.chmod(f.name, 0o755)
+    env = dict(os.environ, ANSIBLE_STDOUT_CALLBACK="json", ANSIBLE_LOAD_CALLBACK_PLUGINS="1")
+    try:
+        p = subprocess.run(["ansible", pat, "-b", "-f", "50", "-m", "script", "-a", f.name],
+                           capture_output=True, text=True, env=env)
+    finally:
+        os.unlink(f.name)
+    try:
+        hosts = json.loads(p.stdout)["plays"][0]["tasks"][0]["hosts"]
+    except (ValueError, KeyError, IndexError):
+        sys.exit(f"ansible failed:\n{p.stderr or p.stdout}")
+    machines, failed = [], []
+    for fqdn, r in hosts.items():
+        try:
+            m = json.loads(r["stdout"].strip().splitlines()[-1])
+        except (KeyError, ValueError, IndexError):
+            failed.append(f"{fqdn.split('.icpcnet')[0]}: {(r.get('msg') or r.get('stderr') or 'no answer').strip()[:100]}")
+            continue
+        m["name"], m["fleet"] = fqdn.split(".")[:2]
+        machines.append(m)
+    return machines, failed
+
+
+VENDORS = [("ASUSTEK", "ASUS"), ("SAMSUNG", "Samsung"), ("MICRO-STAR", "MSI"), ("LENOVO", "Lenovo"),
+           ("HEWLETT-PACKARD", "HP"), ("ACER", "Acer"), ("HUAWEI", "Huawei"), ("DELL", "Dell")]
+
+
+def model(m):
+    name = m["model"] or "?"
+    # Lenovo puts the marketing name in product_version and a part number in product_name
+    if (m["vendor"] or "").upper() == "LENOVO" and m["version"]:
+        name = m["version"]
+    vendor = m["vendor"] or ""
+    vendor = next((short for long, short in VENDORS if vendor.upper().startswith(long)), vendor.split(" Inc")[0])
+    # ASUS repeats the part number: ROG Zephyrus G14 GA403UV_GA403UV
+    name = re.sub(r"\b(\w+)_\1$", r"\1", name)
+    return name if name.lower().startswith(vendor.lower().split()[0] if vendor else "\0") else f"{vendor} {name}".strip()
+
+
+def cpu_name(m):
+    s = m["cpu"]["model"] or "?"
+    for junk in ("(R)", "(TM)", " CPU", " Processor", "11th Gen ", "12th Gen ", "13th Gen ", "Intel Core ", "Intel "):
+        s = s.replace(junk, "")
+    s = s.split(" @ ")[0].replace("AMD ", "").strip()
+    return f"{s} {m['cpu']['cores'] or '?'}c/{m['cpu']['threads']}t"
+
+
+def screen_list(m):
+    out = []
+    for s in m["screens"]:
+        res = s.get("current") or s.get("native") or "off"
+        if s.get("native") and s.get("current") and s["native"] != s["current"]:
+            res += f" (native {s['native']})"
+        what = " ".join(filter(None, (s.get("maker"), s.get("name")))) or s["port"]
+        size = f' {s["inches"]:g}"' if s.get("inches") else ""
+        out.append(f"{'built-in' if s.get('internal') else what}{size} {res}")
+    return out
+
+
+def boot_disk(m):
+    d = next((d for d in m["disks"] if d["boot"]), None)
+    if not d:
+        return "?"
+    kind = "usb" if d["transport"] == "usb" else d["transport"] or ("hdd" if d["rotational"] else "ssd")
+    return f"{d['gb']}GB {kind}"
+
+
+def network_used(m):
+    n = next((n for n in m["network"] if n["default_route"]), None)
+    if not n:
+        return "?"
+    return "wifi" if n["wifi"] else f"wired {n['mbps'] or '?'}M"
+
+
+def row(m):
+    """One flat CSV row per machine"""
+    team = m["team"] or {}
+    bat = m["battery"] or {}
+    return {
+        "site": m["site"], "fleet": m["fleet"], "machine": m["name"], "team_id": team.get("id"), "team": team.get("name"),
+        "vendor": m["vendor"], "model": model(m), "product": m["model"], "family": m["family"], "serial": m["serial"],
+        "form": m["form"], "chassis_type": m["chassis_type"], "firmware": m["firmware"], "secure_boot": m["secure_boot"],
+        "bios": m["bios"], "board": m["board"], "cpu": m["cpu"]["model"], "cores": m["cpu"]["cores"],
+        "threads": m["cpu"]["threads"], "memory": memory(m),
+        "dimms": "; ".join(f"{d['gb']:g}GB {d['type'] or ''} {d['mts'] or ''}".strip() for d in m["memory"]["dimms"]),
+        "boot_disk": boot_disk(m),
+        "disks": "; ".join(f"{d['name']} {d['model'] or ''} {d['gb']}GB {d['transport'] or ''}".replace("  ", " ") for d in m["disks"]),
+        "gpus": "; ".join(m["gpus"]), "network": network_used(m),
+        "nics": "; ".join(f"{n['name']} {'wifi' if n['wifi'] else 'eth'} {n['driver']} {n['mac']}" for n in m["network"]),
+        "screens": "; ".join(screen_list(m)), "touchscreen": m["touchscreen"], "backlight": m["backlight"],
+        "battery_health_pct": bat.get("health_pct"), "battery_charge_pct": bat.get("charge_pct"), "on_ac": bat.get("on_ac"),
+        "kernel": m["kernel"],
+    }
+
+
+def memory(m):
+    """What's installed, which is more than the kernel says it can use"""
+    gb = sum(d["gb"] for d in m["memory"]["dimms"]) or m["memory"]["total_gb"] or 0
+    return f"{gb:g}GB"
+
+
+def counts(ms, key):
+    c = collections.Counter(key(m) for m in ms)
+    return ", ".join(f"{v} ({n})" if len(c) > 1 else v for v, n in c.most_common())
+
+
+def main(target="all"):
+    sites = targets()
+    pat, wanted = pattern(target, sites)
+    machines, failed = collect(pat)
+    for m in machines:
+        m["site"] = sites.get((m["fleet"], m["name"])) or "(no site: still in setup)"
+    machines = [m for m in machines if wanted(m["site"])]
+    if not machines and not failed:
+        sys.exit(f"No connected machines in {target}")
+
+    by_site = collections.defaultdict(list)
+    for m in machines:
+        by_site[m["site"]].append(m)
+    for site in sorted(by_site):
+        ms = sorted(by_site[site], key=lambda m: m["name"])
+        print(f"== {site}: {len(ms)} machines")
+        print(f"  model: {counts(ms, model)}")
+        print(f"  form: {counts(ms, lambda m: m['form'])}; firmware: {counts(ms, lambda m: m['firmware'])}")
+        print(f"  cpu: {counts(ms, cpu_name)}")
+        print(f"  memory: {counts(ms, memory)}")
+        print(f"  screens: {counts(ms, lambda m: ' + '.join(screen_list(m)) or 'none')}")
+        print(f"  boot disk: {counts(ms, boot_disk)}; network: {counts(ms, network_used)}")
+        bats = [m for m in ms if m["battery"]]
+        if bats:
+            worst = sorted(bats, key=lambda m: m["battery"]["health_pct"] or 100)[:5]
+            print("  batteries (worst health): " + ", ".join(
+                f"{m['name']} {m['battery']['health_pct']}%{'' if m['battery']['on_ac'] is not False else ' unplugged'}" for m in worst))
+        print()
+    # A site's machines are asked along with the rest of its fleet
+    failed = [f for f in failed if wanted(sites.get(tuple(f.split(":")[0].split(".")[::-1]), ""))]
+    if failed:
+        print("== Couldn't ask")
+        for f in sorted(failed):
+            print(f"  {f}")
+        print()
+
+    rows = [row(m) for m in sorted(machines, key=lambda m: (m["site"], m["name"]))]
+    OUT.mkdir(parents=True, exist_ok=True)
+    os.chmod(OUT, 0o755)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"{stamp}-{(target or 'all').replace('/', '-').split('.icpcnet')[0]}"
+    (OUT / f"{name}.json").write_text(json.dumps(machines, indent=1))
+    with open(OUT / f"{name}.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ["site"])
+        w.writeheader()
+        w.writerows(rows)
+    for ext in ("json", "csv"):
+        os.chmod(OUT / f"{name}.{ext}", 0o644)
+    print(f"{len(machines)} machines at {len(by_site)} sites. "
+          f"Wrote /contestweb/inventory/{name}.csv and .json")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:2])
