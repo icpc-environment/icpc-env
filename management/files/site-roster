@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Each site's teams and printers, from the site configs contestforge publishes.
+
+Usage: site-roster   (run locally, from management/)
+
+Prints JSON: {site id: {"name", "teams": [{id, name, affiliation}], "printers":
+[{uri, driver, note}]}}, or {"error"} for a site it couldn't read. `just contest
+check` sends it to site-check, to compare against what machines have.
+
+Site configs are encrypted with age passphrases. It tries the ones the images
+have baked in (config_passphrases in the region group_vars), then any in
+ICPC_CONFIG_PASSPHRASES (whitespace-separated; set it in the repo's .env). It
+needs age 1.3+ for its batchpass plugin. Nothing else in the decrypted configs
+(enrollment tokens, ssh settings) is kept or printed.
+"""
+import concurrent.futures
+import glob
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+CONFIG_URL = os.environ.get("ICPC_CONFIG_URL", "https://configs.cloudcontest.org/v2")
+GROUP_VARS = Path(__file__).resolve().parent.parent.parent / "group_vars"
+
+
+def passphrases():
+    found = []
+    try:
+        import yaml
+        for f in sorted(glob.glob(str(GROUP_VARS / "*.yml"))):
+            found += (yaml.safe_load(open(f)) or {}).get("config_passphrases") or []
+    except ImportError:
+        print("site-roster: no PyYAML, so only using ICPC_CONFIG_PASSPHRASES", file=sys.stderr)
+    found += os.environ.get("ICPC_CONFIG_PASSPHRASES", "").split()
+    return list(dict.fromkeys(found))
+
+
+def fetch(path):
+    request = urllib.request.Request(f"{CONFIG_URL}/{path}", headers={"User-Agent": "icpc-site-roster"})
+    with urllib.request.urlopen(request, timeout=15) as r:
+        return json.load(r)
+
+
+def decrypt(armored, secrets):
+    for secret in secrets:
+        p = subprocess.run(["age", "-d", "-j", "batchpass"], input=armored.encode(), capture_output=True,
+                           env=dict(os.environ, AGE_PASSPHRASE=secret))
+        if p.returncode == 0:
+            return json.loads(p.stdout)
+    return None
+
+
+def sites(tree):
+    if tree.get("type") == "site":
+        yield tree["id"], tree.get("name", "")
+    for child in tree.get("children", []):
+        yield from sites(child)
+
+
+def roster(site_id, name, secrets):
+    try:
+        config = fetch(f"{site_id}/config.json")
+    except Exception as e:
+        return {"name": name, "error": f"couldn't fetch its config: {e}"}
+    data = config.get("data", {})
+    if config.get("encrypted"):
+        data = decrypt(config.get("encryptedData", ""), secrets)
+        if data is None:
+            return {"name": name, "error": "none of the passphrases decrypt its config"}
+    return {
+        "name": name,
+        "teams": [{k: str(t.get(k) or "") for k in ("id", "name", "affiliation")} for t in data.get("teams", [])],
+        "printers": [{k: p.get(k) for k in ("uri", "driver", "note")} for p in data.get("printers", [])],
+    }
+
+
+def main():
+    secrets = passphrases()
+    contests = fetch("contests.json")
+    found = [s for c in contests for s in sites(fetch(f"{c['id']}/tree.json"))]
+    # Each wrong passphrase costs a second of scrypt, so in parallel
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        result = dict(zip([s for s, _ in found], pool.map(lambda s: roster(*s, secrets), found)))
+    json.dump(result, sys.stdout)
+
+
+if __name__ == "__main__":
+    main()

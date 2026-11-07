@@ -261,7 +261,12 @@ behind on ansible-pull, settings that differ between machines, team resets
 since setup, stale backups, and machines seen today that aren't connected
 now. `target` is a fleet, a site (`fiu` or `bigsouth2026/southeast/fiu`), a
 machine, or `all`. It only reads, and runs `files/site-check` without
-installing it.
+installing it. It also compares against each site's teams and printers in
+contestforge, which `files/site-roster` gets by decrypting the published site
+configs here, with the region group_vars' `config_passphrases` (and any in
+`ICPC_CONFIG_PASSPHRASES` in the repo's `.env`). That needs `age` 1.3 or later,
+for its batchpass plugin; without it the check still runs, just without the
+roster.
 
 Grafana's Contest overview (`files/grafana/contest-overview.json`) shows the same
 things by fleet and site. Set "Up longer than" to the time since you asked sites to

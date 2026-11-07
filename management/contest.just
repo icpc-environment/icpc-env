@@ -81,7 +81,16 @@ purge-backups fleet:
 
 # Is each site ready: duplicate teams, printers (and any typed in by hand), versions, resets, backups, settings that differ. Read-only
 check target="all":
-    just mgmt ssh python3 - "$1" < files/site-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Each site's teams and printers in contestforge, decrypted here, where the passphrases are
+    if roster=$(python3 files/site-roster); then
+      just mgmt ssh 'cat > /run/site-roster.json' <<<"$roster"
+      just mgmt ssh python3 - "$1" /run/site-roster.json < files/site-check
+    else
+      echo "Couldn't read the site rosters, so not comparing against them" >&2
+      just mgmt ssh python3 - "$1" < files/site-check
+    fi
 
 # Grab every connected machine's screen, into https://<server>/contestweb/screens/
 screenshots fleet="":

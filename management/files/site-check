@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Is each site ready: one report per site of what its connected machines say.
 
-Usage: site-check [TARGET]   (on the management server, as root)
+Usage: site-check [TARGET [ROSTER]]   (on the management server, as root)
 
 TARGET is all (the default), a fleet (bigsouth2026-southeast), a site
 (bigsouth2026/southeast/fiu, or just fiu), or one machine's full name.
+ROSTER is site-roster's JSON of each site's teams and printers in contestforge;
+with it, it also says which teams aren't connected and compares printers.
 
 Asks every connected machine in TARGET, read-only, for its team, printers and
 their CUPS queues, versions and setup, then per site lists what's wrong
@@ -120,18 +122,21 @@ def targets():
         return {}
 
 
-def pattern(target, sites):
-    """The ansible pattern for TARGET, and a test for which sites it means"""
+def pattern(target, sites, roster):
+    """The ansible pattern for TARGET (None if nothing's connected), and a test for which sites it means"""
     fleets = {f for f, _ in sites}
     if target in ("", "all"):
         return "all", lambda site: True
-    if target in fleets or target.endswith(".icpcnet.internal"):
+    if target in fleets:
+        return target, lambda site: site.startswith(target.replace("-", "/", 1) + "/") or \
+            any(f == target and s == site for (f, _), s in sites.items())
+    if target.endswith(".icpcnet.internal"):
         return target, lambda site: True
     match = lambda site: target in (site, site.split("/")[-1])
     hit = sorted({f for (f, _), s in sites.items() if match(s)})
-    if not hit:
-        sys.exit(f"No connected machines in fleet or site {target}")
-    return ":".join(hit), match
+    if not hit and not any(match(s) for s in roster):
+        sys.exit(f"No fleet or site {target}, connected or in the roster")
+    return ":".join(hit) or None, match
 
 
 def collect(pat):
@@ -200,7 +205,13 @@ def counts(ms, key):
     return [(n, v) for v, n in c.most_common()]
 
 
-def report(site, ms, problems, teams_in_fleet, heads):
+def team_list(teams, limit=30):
+    teams = sorted(teams, key=lambda t: (len(t["id"]), t["id"]))
+    return ", ".join(f"{t['id']} {t['name']}" for t in teams[:limit]) + \
+        (f" and {len(teams) - limit} more" if len(teams) > limit else "")
+
+
+def report(site, ms, problems, teams_in_fleet, heads, roster):
     out = []
 
     def bad(what, who):
@@ -209,7 +220,20 @@ def report(site, ms, problems, teams_in_fleet, heads):
             out.append(f"  ! {what}: {names(who)}")
 
     ids = sorted({team_id(m) for m in ms} - {""}, key=lambda t: (len(t), t))
-    out.append(f"  teams: {len(ids)}" + (f" ({ids[0]} to {ids[-1]})" if ids else ""))
+    expected = {t["id"]: t for t in (roster or {}).get("teams", [])}
+    if roster and "error" in roster:
+        out.append(f"  roster: {roster['error']}")
+    if expected:
+        missing = [t for i, t in expected.items() if i not in ids]
+        out.append(f"  teams: {len(set(ids) & set(expected))} of {len(expected)} connected"
+                   + (f"; not connected: {team_list(missing)}" if missing and ms else ""))
+        bad("team not in contestforge's roster for this site", [m for m in ms if team_id(m) and team_id(m) not in expected])
+        bad("team name differs from contestforge's", [m for m in ms if team_id(m) in expected
+                                                       and (m["config"].get("team") or {}).get("name") != expected[team_id(m)]["name"]])
+    else:
+        out.append(f"  teams: {len(ids)}" + (f" ({ids[0]} to {ids[-1]})" if ids else ""))
+    if not ms:
+        return out
     bad("no team", [m for m in ms if not team_id(m)])
     # Teams are unique across the fleet, not just the site
     for t in ids:
@@ -226,7 +250,14 @@ def report(site, ms, problems, teams_in_fleet, heads):
     for n, s in sets:
         out.append(f"    {n:>3}  {' + '.join(s) if s else '(none)'}")
     bad("no printer", [m for m in ms if not m["config"].get("printers")])
-    bad("printer typed in by hand", [m for m in ms if any(p.get("group") == "manual" for p in m["config"].get("printers", []))])
+    official = {p["uri"] for p in (roster or {}).get("printers", [])}
+    if roster and "printers" in roster and not official:
+        out.append("    (contestforge has no printers for this site, so they were all typed in by hand)")
+    elif official:
+        out.append(f"    contestforge has: {', '.join(sorted(official))}")
+        bad("printer not one of contestforge's", [m for m in ms if {p["uri"] for p in m["config"].get("printers", [])} - official])
+    else:
+        bad("printer typed in by hand", [m for m in ms if any(p.get("group") == "manual" for p in m["config"].get("printers", []))])
     bad("printer not reachable from the machine", [m for m in ms if any(v is False for v in m["reachable"].values())])
     bad("printer missing from CUPS", [m for m in ms if {p["uri"] for p in m["config"].get("printers", [])}
                                       - {q["uri"] for n, q in m["queues"].items() if n.startswith("Printer")}])
@@ -278,15 +309,20 @@ def report(site, ms, problems, teams_in_fleet, heads):
     bad("backups disabled", [m for m in ms if not (m["config"].get("backup") or {}).get("enabled")])
     bad(f"no backup in {BACKUP_LIMIT // 60} min", [m for m in ms if (m["config"].get("backup") or {}).get("enabled")
                                                     and (last_backup(m) or 1e9) > BACKUP_LIMIT])
-    out.append("  at the screen: " + ", ".join(f"{v or 'login screen'} ({n})" for n, v in counts(ms, lambda m: ",".join(m["users"]))))
+    # Two users means someone used Switch User, leaving the first session running underneath
+    screen = counts(ms, lambda m: ",".join(m["users"]))
+    out.append("  at the screen: " + ", ".join(
+        f"{v or 'login screen'} ({n}" + (f": {names([m for m in ms if ','.join(m['users']) == v], 5)})" if i and n <= 5 else ")")
+        for i, (n, v) in enumerate(screen)))
     return out
 
 
-def main(target):
+def main(target, roster_path=None):
+    roster = json.loads(Path(roster_path).read_text()) if roster_path else {}
     sites = targets()
-    pat, wanted = pattern(target, sites)
+    pat, wanted = pattern(target, sites, roster)
     start = time.time()
-    machines, failed = collect(pat)
+    machines, failed = collect(pat) if pat else ([], [])
     for m in machines:
         # How long ansible took bounds how far off a machine's clock can look
         m["_seen"], m["_rtt"] = start, time.time() - start
@@ -301,6 +337,11 @@ def main(target):
     by_site = collections.defaultdict(list)
     for m in machines:
         by_site[m["site"]].append(m)
+    # Sites in the roster with nothing connected, unless TARGET is one machine
+    if not target.endswith(".icpcnet.internal"):
+        for site in roster:
+            if wanted(site):
+                by_site.setdefault(site, [])
 
     # Seen in the last day, but not connected now
     seen = collections.defaultdict(set)
@@ -313,11 +354,12 @@ def main(target):
     problems = []
     for site in sorted(by_site):
         ms = by_site[site]
-        print(f"== {site} ({', '.join(sorted({m['fleet'] for m in ms}))}): {len(ms)} machines")
+        fleets = ", ".join(sorted({m["fleet"] for m in ms})) or "nothing connected"
+        print(f"== {site} ({fleets}): {len(ms)} machines")
         if site.startswith("(no site"):
             print(f"  {names(ms, 40)}")
             continue
-        for line in report(site, ms, problems, teams_in_fleet, heads):
+        for line in report(site, ms, problems, teams_in_fleet, heads, roster.get(site)):
             print(line)
         gone = seen.get(site, set()) - {m["name"] for m in ms}
         if gone:
@@ -328,10 +370,17 @@ def main(target):
         for f in sorted(failed):
             print(f"  {f}")
         print()
-    ok = sorted(set(by_site) - set(problems) - {s for s in by_site if s.startswith("(no site")})
-    print(f"{len(machines)} machines at {len(by_site)} sites. "
-          f"Look at: {', '.join(sorted(set(problems))) or 'nothing'}" + (f". Clean: {', '.join(ok)}" if ok else ""))
+    empty = sorted(s for s in by_site if not by_site[s])
+    ok = sorted(set(by_site) - set(problems) - set(empty) - {s for s in by_site if s.startswith("(no site")})
+    # Team ids repeat across contests, so by contest (a site's parent)
+    teams = {(s.rsplit("/", 1)[0], t["id"]) for s, r in roster.items() if wanted(s) for t in r.get("teams", [])}
+    if teams:
+        connected = {(m["site"].rsplit("/", 1)[0], team_id(m)) for m in machines}
+        print(f"{len(connected & teams)} of {len(teams)} rostered teams connected.")
+    print(f"{len(machines)} machines at {len([s for s in by_site if by_site[s]])} sites. "
+          f"Look at: {', '.join(sorted(set(problems))) or 'nothing'}" + (f". Clean: {', '.join(ok)}" if ok else "")
+          + (f". Nothing connected: {', '.join(empty)}" if empty else ""))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "all")
+    main(*sys.argv[1:3]) if len(sys.argv) > 1 else main("all")
