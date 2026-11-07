@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Find the IPP URI for a printer or print server, and the driver to use.
+
+Usage: probe-ipp HOST [PATH...]
+
+First asks HOST over DNS-SD (a unicast mDNS query to its port 5353) which IPP
+services it announces, with their paths. Then asks for its printer attributes
+over ipps and ipp at those paths and the usual ones (plus any PATHs given), and
+lists each CUPS queue if it's a CUPS server.
+If it has a raw print port (9100), asks it over PJL what it is and which
+languages it speaks, for printers whose IPP is off or broken.
+Run it from somewhere that can reach the printer, e.g. a team machine, through
+the management server:
+
+  just mgmt ssh "ssh icpc-team-206.bigsouth2026-southeast.icpcnet.internal python3 - HOST" < tools/probe-ipp
+
+There's no listing of every printer on the subnet: team machines don't run
+avahi, and their firewall drops the replies to a multicast query.
+
+Only standard library, and it only reads: DNS-SD queries,
+Get-Printer-Attributes, CUPS-Get-Printers and PJL INFO, never a print job.
+"""
+import http.client
+import random
+import socket
+import ssl
+import struct
+import sys
+
+PORTS = [631, 443, 80, 8631]
+RAW_PORT = 9100
+# Printers' own paths (HP, Brother, Canon, Epson, Xerox, Kyocera: /ipp/print;
+# Ricoh: /printer; others /ipp, /ipp/printer, /ipp/port1), then the root,
+# which is where CUPS answers CUPS-Get-Printers
+PATHS = ["/ipp/print", "/ipp", "/ipp/printer", "/printer", "/ipp/port1", "/ipp/lp", "/"]
+ATTRS = ["printer-name", "printer-uri-supported", "printer-make-and-model", "document-format-supported",
+         "printer-state", "printer-is-accepting-jobs", "cups-version"]
+TIMEOUT = 4
+
+GET_PRINTER_ATTRIBUTES = 0x000B
+CUPS_GET_PRINTERS = 0x4002
+
+
+def attr(tag, name, value):
+    v = value if isinstance(value, bytes) else value.encode()
+    return struct.pack(">BH", tag, len(name)) + name.encode() + struct.pack(">H", len(v)) + v
+
+
+VERSION_NOT_SUPPORTED = 0x0503
+
+
+def request(op, uri, version=(2, 0)):
+    body = struct.pack(">BBHI", *version, op, 1) + b"\x01"
+    body += attr(0x47, "attributes-charset", "utf-8")
+    body += attr(0x48, "attributes-natural-language", "en")
+    body += attr(0x45, "printer-uri", uri)
+    for i, a in enumerate(ATTRS):
+        body += attr(0x44, "requested-attributes" if i == 0 else "", a)
+    return body + b"\x03"
+
+
+def parse(data):
+    """Status code, and a list of attribute groups ({name: [values]})"""
+    status = struct.unpack(">H", data[2:4])[0]
+    groups, group, name, i = [], None, None, 8
+    while i < len(data):
+        tag = data[i]
+        i += 1
+        if tag == 0x03:
+            break
+        if tag < 0x10:
+            group = {}
+            groups.append((tag, group))
+            continue
+        nlen = struct.unpack(">H", data[i:i + 2])[0]
+        i += 2
+        if nlen:
+            name = data[i:i + nlen].decode(errors="replace")
+        i += nlen
+        vlen = struct.unpack(">H", data[i:i + 2])[0]
+        i += 2
+        raw = data[i:i + vlen]
+        i += vlen
+        if tag in (0x21, 0x23) and vlen == 4:
+            value = struct.unpack(">i", raw)[0]
+        elif tag == 0x22:
+            value = bool(raw[0])
+        else:
+            value = raw.decode(errors="replace")
+        group.setdefault(name, []).append(value)
+    return status, [g for tag, g in groups if tag == 0x04]
+
+
+def post(host, port, tls, path, body):
+    if tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(host, port, timeout=TIMEOUT, context=ctx)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=TIMEOUT)
+    try:
+        conn.request("POST", path, body, {"Content-Type": "application/ipp"})
+        r = conn.getresponse()
+        data = r.read()
+        return r.status, r.getheader("Server") or "", data
+    finally:
+        conn.close()
+
+
+def port_open(host, port):
+    # Twice, as a printer that's asleep can miss the first
+    for _ in range(2):
+        try:
+            socket.create_connection((host, port), timeout=TIMEOUT).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def pjl(host, command):
+    """A PJL query's answer from the raw print port, or None"""
+    try:
+        with socket.create_connection((host, RAW_PORT), timeout=TIMEOUT) as s:
+            s.sendall(b"\x1b%-12345X@PJL " + command.encode() + b"\r\n\x1b%-12345X")
+            out = b""
+            while b"\x0c" not in out:
+                d = s.recv(4096)
+                if not d:
+                    break
+                out += d
+    except OSError:
+        return None
+    # The answer echoes the command first
+    lines = out.replace(b"\x0c", b"").decode(errors="replace").splitlines()[1:]
+    return [l.strip().strip('"') for l in lines if l.strip()]
+
+
+def show_raw(host):
+    model = pjl(host, "INFO ID")
+    config = pjl(host, "INFO CONFIG") or []
+    # LANGUAGES [n ENUMERATED] is followed by one language per line
+    langs = []
+    for i, line in enumerate(config):
+        if line.startswith("LANGUAGES ["):
+            n = int(line.split("[")[1].split()[0])
+            langs = config[i + 1:i + 1 + n]
+            break
+    driver = "ps" if "POSTSCRIPT" in langs else "pcl" if any(l.startswith("PCL") for l in langs) else "ps or pcl, depending on the model"
+    print(f"  socket://{host}:{RAW_PORT}")
+    print(f"    model:     {(model or ['? (no PJL answer)'])[0]}")
+    if langs:
+        print(f"    languages: {', '.join(langs)}")
+    print(f"    driver:    {driver}")
+
+
+MDNS_PORT = 5353
+PTR, TXT, SRV = 12, 16, 33
+
+
+def dns_name(data, i):
+    """A (possibly compressed) name at offset i, and the offset after it"""
+    labels, end = [], None
+    while True:
+        n = data[i]
+        if n & 0xC0 == 0xC0:
+            end = end or i + 2
+            i = struct.unpack(">H", data[i:i + 2])[0] & 0x3FFF
+        elif n == 0:
+            return ".".join(labels), end or i + 1
+        else:
+            labels.append(data[i + 1:i + 1 + n].decode(errors="replace"))
+            i += 1 + n
+
+
+def dns_query(host, name, qtype):
+    """Every record in the answer to a unicast mDNS query: [(name, type, rdata offset, message)]"""
+    qid = random.randrange(1 << 16)
+    q = struct.pack(">HHHHHH", qid, 0, 1, 0, 0, 0)
+    q += b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0"
+    q += struct.pack(">HH", qtype, 1)
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(2)
+        try:
+            s.sendto(q, (host, MDNS_PORT))
+            data = s.recv(9000)
+        except OSError:
+            return []
+    if len(data) < 12 or struct.unpack(">H", data[:2])[0] != qid:
+        return []
+    qd, an, ns, ar = struct.unpack(">HHHH", data[4:12])
+    i = 12
+    for _ in range(qd):
+        i = dns_name(data, i)[1] + 4
+    records = []
+    for _ in range(an + ns + ar):
+        rname, i = dns_name(data, i)
+        rtype, _, _, rlen = struct.unpack(">HHIH", data[i:i + 10])
+        records.append((rname.lower(), rtype, i + 10, rlen, data))
+        i += 10 + rlen
+    return records
+
+
+def dnssd(host):
+    """IPP services HOST announces: [(scheme, port, path, txt)]"""
+    found = []
+    for scheme in ("ipps", "ipp"):
+        service = f"_{scheme}._tcp.local"
+        records = dns_query(host, service, PTR)
+        for inst in [dns_name(d, o)[0] for n, t, o, l, d in records if t == PTR and n == service]:
+            # Responders usually add the SRV and TXT records; ask if they didn't
+            mine = [r for r in records if r[0] == inst.lower()]
+            if not any(r[1] == SRV for r in mine):
+                mine += dns_query(host, inst, SRV)
+            if not any(r[1] == TXT for r in mine):
+                mine += dns_query(host, inst, TXT)
+            port = next((struct.unpack(">H", d[o + 4:o + 6])[0] for n, t, o, l, d in mine if t == SRV), 631)
+            txt = {}
+            for n, t, o, l, d in mine:
+                j = o
+                while t == TXT and j < o + l:
+                    k, _, v = d[j + 1:j + 1 + d[j]].decode(errors="replace").partition("=")
+                    txt.setdefault(k.lower(), v)
+                    j += 1 + d[j]
+            found.append((scheme, port, "/" + txt.get("rp", ""), txt))
+    return found
+
+
+def speaks_tls(host, port):
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), timeout=TIMEOUT) as s, ctx.wrap_socket(s, server_hostname=host):
+            return True
+    except OSError:
+        return False
+
+
+def driver_for(formats, server):
+    """Which icpc-apply driver suits a printer with these document formats"""
+    f = {x.lower() for x in formats}
+    old_cups = server.startswith("CUPS/1.") or server.startswith("CUPS/2.0") or server.startswith("CUPS/2.1")
+    if not old_cups and f & {"application/pdf", "image/urf", "image/pwg-raster"}:
+        return "everywhere"
+    if "application/postscript" in f or "application/vnd.cups-postscript" in f:
+        return "ps"
+    if f & {"application/vnd.hp-pcl", "application/pcl"}:
+        return "pcl"
+    if old_cups:
+        return "ps (CUPS before 2.2 can't do everywhere; it usually takes postscript)"
+    return "unknown: none of pdf, urf, pwg-raster, postscript or pcl"
+
+
+# The formats that decide the driver; CUPS servers list dozens more
+FORMATS = ["application/pdf", "image/urf", "image/pwg-raster", "application/postscript", "application/vnd.hp-pcl"]
+
+
+def show(uri, server, attrs, brief=False):
+    first = lambda k: (attrs.get(k) or [""])[0]
+    formats = [f.lower() for f in attrs.get("document-format-supported", [])]
+    state = {3: "idle", 4: "printing", 5: "stopped"}.get(first("printer-state"), first("printer-state"))
+    accepting = "" if first("printer-is-accepting-jobs") is not False else ", NOT accepting jobs"
+    if brief:
+        print(f"  {uri}  driver {driver_for(formats, server)}  ({first('printer-make-and-model') or '?'}, {state}{accepting})")
+        return
+    print(f"  {uri}")
+    print(f"    model:     {first('printer-make-and-model') or '?'} ({state}{accepting})")
+    if attrs.get("printer-uri-supported"):
+        print(f"    calls itself: {' '.join(attrs['printer-uri-supported'])}")
+    print(f"    formats:   {', '.join(f for f in FORMATS if f in formats) or 'none of ' + ', '.join(FORMATS)}")
+    print(f"    driver:    {driver_for(formats, server)}")
+
+
+def main(host, extra_paths):
+    announced = dnssd(host)
+    if announced:
+        print("Announces over DNS-SD:")
+        for scheme, port, path, txt in announced:
+            print(f"  {scheme}://{host}:{port}{path}  {txt.get('ty', '?')}  "
+                  f"pdl: {txt.get('pdl', '?')}" + (f"  URF: {txt['urf']}" if "urf" in txt else ""))
+    else:
+        print("Nothing over DNS-SD (no answer on port 5353)")
+    # Try the paths it announces first
+    extra_paths = list(dict.fromkeys(extra_paths + [path for _, _, path, _ in announced]))
+    ports = list(dict.fromkeys([port for _, port, _, _ in announced] + PORTS))
+    ports = [p for p in ports if port_open(host, p)]
+    raw = port_open(host, RAW_PORT)
+    print(f"{host}: open ports {', '.join(map(str, ports + [RAW_PORT] * raw)) or 'none'} "
+          f"(of {', '.join(map(str, list(dict.fromkeys(PORTS + [p for _, p, _, _ in announced])) + [RAW_PORT]))})")
+    found = 0
+    rejected = set()
+    for port in ports:
+        schemes = [("ipps", True)] if speaks_tls(host, port) else []
+        # CUPS takes plain ipp and TLS on the same port
+        schemes.append(("ipp", False))
+        for scheme, tls in schemes:
+            for path in extra_paths + PATHS:
+                uri = f"{scheme}://{host}:{port}{path}"
+                try:
+                    http_status, server, data = post(host, port, tls, path, request(GET_PRINTER_ATTRIBUTES, uri))
+                    if http_status == 200 and len(data) >= 8 and parse(data)[0] == VERSION_NOT_SUPPORTED:
+                        http_status, server, data = post(host, port, tls, path,
+                                                         request(GET_PRINTER_ATTRIBUTES, uri, (1, 1)))
+                except (OSError, http.client.HTTPException):
+                    break
+                if http_status != 200 or len(data) < 8:
+                    continue
+                status, groups = parse(data)
+                if status == VERSION_NOT_SUPPORTED:
+                    rejected.add(uri)
+                    continue
+                if status < 0x100 and groups and path != "/":
+                    if not found:
+                        print("Printers:")
+                    found += 1
+                    show(uri, server, groups[0])
+                    if not groups[0].get("printer-make-and-model") and raw:
+                        print(f"    PJL says:  {(pjl(host, 'INFO ID') or ['nothing'])[0]}")
+                    # Printers tend to answer on any path, so the first is enough
+                    break
+                # A CUPS server: list its queues
+                if path == "/" and "CUPS" in server:
+                    try:
+                        _, _, data = post(host, port, tls, "/", request(CUPS_GET_PRINTERS, uri))
+                        _, queues = parse(data)
+                    except (OSError, http.client.HTTPException):
+                        queues = []
+                    print(f"CUPS server ({server}) at {scheme}://{host}:{port}, {len(queues)} queue(s)."
+                          + (f" ipp:// works on port {port} too." if tls else ""))
+                    for q in queues:
+                        name = (q.get("printer-name") or ["?"])[0]
+                        show(f"{scheme}://{host}:{port}/printers/{name}", server, q, brief=True)
+                        found += 1
+            if found:
+                # The first scheme that works on a port is enough
+                break
+    if rejected:
+        print(f"Speaks IPP but rejects every version (IPP is probably broken or switched off on it), "
+              f"e.g. {sorted(rejected)[0]}")
+    if raw and not found:
+        print("Raw printing instead:")
+        show_raw(host)
+        return 0
+    if not found:
+        print("No IPP printer found. Try giving the path, e.g. probe-ipp HOST /printers/NAME")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(2)
+    sys.exit(main(sys.argv[1], sys.argv[2:]))
